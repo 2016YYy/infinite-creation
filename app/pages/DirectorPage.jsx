@@ -15,6 +15,8 @@ import { CHARACTER_COLORS } from '../../lib/core/shot-grid.js';
 import { MountSync, MOUNT_SOCKETS, MOUNT_SOCKET_LABELS } from '../../lib/director/mounts.js';
 // 静态 import：以前用 await import() 会生成独立 chunk，浏览器可能缓存旧版导致导出格式改动不生效
 import { Exporter } from '../../lib/director/exporter.js';
+import { reaimCameraAtActor, cameraForward, shiftCamsWithObject, AIM_TARGET_HEIGHT } from '../../lib/director/camera-rig.js';
+import { canonicalPose } from '../../lib/director/rig.js';
 const mountSync = new MountSync();
 
 // 姿态预设中文名（reveric 22 预设）
@@ -112,8 +114,10 @@ export default function DirectorPage() {
   const [moveModal, setMoveModal] = useState(null); // {cameraId}
   const [shotRefsOpen, setShotRefsOpen] = useState(false); // 分镜参考帧清单
   const [shotRefs, setShotRefs] = useState([]);
-  const [shotPicker, setShotPicker] = useState(null); // {projectId, projects, shots, chapters, chapter, selected:Set, loading, importing}
+  const [shotPicker, setShotPicker] = useState(null); // {projectId, projects, shots, chapters, chapter, selected:Set, loading, step:'shot'|'mode', mode:null|'model'|'panorama'|'gaussian', importing}
   const [importing, setImporting] = useState(false);
+  const [panoBusy, setPanoBusy] = useState(false); // 场景图全景模式：360° 全景图生成中
+  const [gaussianModal, setGaussianModal] = useState(null); // {phase:'generating'|'ready'|'error', label, pct, result, error}
   const [aiChatOpen, setAiChatOpen] = useState(false);
   const [aiMessages, setAiMessages] = useState([]); // {role:'user'|'assistant', content}
   const [aiInput, setAiInput] = useState('');
@@ -172,6 +176,20 @@ export default function DirectorPage() {
       pathMgrRef.current = new PathManager(scene);
       timelineRef.current = new TimelineManager(d);
       scene.onFrameSelect = (f) => syncFrameRef.current?.(f);
+      // XYZ 拖动框：拖动前记撤销栈，拖动中回写 doc.position，松手后刷新属性面板
+      scene.onTransformStart = () => pushUndo();
+      scene.onTransformChange = (id, pos) => {
+        const obj = (docRef.current?.objects || []).find(o => o.id === id);
+        if (!obj) return;
+        const prev = Array.isArray(obj.position) ? obj.position : [0, 0, 0];
+        obj.position = pos;
+        // 被挪动的对象若正是某些机位的注视目标（look_at + object/bone），机位随它平移，保持取景角度/距离
+        syncCamsWithObject(id, [pos[0] - (prev[0] || 0), pos[1] - (prev[1] || 0), pos[2] - (prev[2] || 0)]);
+      };
+      scene.onTransformEnd = () => {
+        setDoc({ ...docRef.current });
+        markDirty();
+      };
       setDoc(d);
       setLoading(false);
       // 加载已有工程：优先用作品集卡片带来的 ?id= 深链，否则载入最近更新的工程
@@ -221,6 +239,7 @@ export default function DirectorPage() {
     while (scene.scene.children.length > 0) {
       const child = scene.scene.children[0];
       scene.scene.remove(child);
+      if (child.isTransformControlsRoot) continue; // 变换框 helper 复用，不能 dispose 其内部几何/材质
       if (child.geometry) child.geometry.dispose?.();
       if (child.material) {
         if (Array.isArray(child.material)) child.material.forEach(m => m.dispose?.());
@@ -231,6 +250,18 @@ export default function DirectorPage() {
     scene.doc = d;
     scene._setupLights();
     scene._setupGround();
+    // 场景图全景模式：doc.panorama.panorama 存在时用 360° 等距柱状全景图当环境背景；否则恢复纯色背景 + 白模地面
+    await scene.setPanorama(d.panorama);
+    // 高斯场景背景：仅当 doc.gaussian 与当前全景图匹配时才恢复（导入别的场景后不复用旧高斯）；
+    // 先清理上一个工程可能残留的高斯引用（children 已被清空，但 scene.gaussianViewer 引用还在）。
+    scene.clearGaussian(false);
+    const gm = d.gaussian;
+    const gaussMatches = gm?.url && (!gm.panorama || gm.panorama === d.panorama?.panorama);
+    if (gaussMatches) {
+      await scene.setGaussian(gm);
+      const gy = Number.isFinite(gm.yaw) ? gm.yaw : (Number.isFinite(d.panorama?.yaw) ? d.panorama.yaw : Math.PI / 2);
+      scene.frameGaussianView(gy);
+    }
     actorMgrRef.current = new ActorManager(scene);
     propMgrRef.current = new PropManager(scene);
     camMgrRef.current = new CameraManager(scene, d);
@@ -249,11 +280,90 @@ export default function DirectorPage() {
       pathMgrRef.current.add(p);
       if (showPaths) pathMgrRef.current.show(p.id, true);
     }
+    // 自由曲线运镜：重建曲线预览线
+    for (const mv of d.camera_moves || []) {
+      if (mv.kind === 'custom' && Array.isArray(mv.points) && mv.points.length >= 2) {
+        rebuildCurvePreview(mv.id);
+      }
+    }
     // 导入/加载后容器尺寸可能已变化（初始缓冲区 800×400 与实际容器不符 → 画面拉伸变形），用实际尺寸重设
     const c = scene.canvas;
     if (c && c.clientWidth && c.clientHeight) scene.resize(c.clientWidth, c.clientHeight);
+    // 清空 children 时移走了变换框 helper，重建对象后重新 attach 到当前选中物品
+    const sp = scene.selectedId ? propMgrRef.current?.get(scene.selectedId) : null;
+    scene.select(scene.selectedId, { allowGizmo: !sp?.def?.mount });
     scene.render();
     syncFrame(currentFrame);
+  }
+
+  // 加载生成好的高斯场景并写入 doc（随工程保存）
+  async function loadGaussianResult(result) {
+    const scene = sceneRef.current;
+    const d = docRef.current;
+    if (!scene || !d || !result?.url) return;
+    await scene.setGaussian({ url: result.url, yaw: result.yaw, panorama: d.panorama?.panorama });
+    const yaw = Number.isFinite(result.yaw) ? result.yaw : (Number.isFinite(d.panorama?.yaw) ? d.panorama.yaw : Math.PI / 2);
+    scene.frameGaussianView(yaw);
+    d.gaussian = {
+      url: result.url, yaw: result.yaw, panorama: d.panorama?.panorama,
+      source: result.source, kind: result.kind, count: result.count,
+    };
+    markDirty();
+  }
+
+  // 按场景参考图（或全景图）现场生成精简高斯并自动加载（由导入弹框「使用高斯场景」触发，无顶栏按钮）。
+  // 基于当前导入的场景图片重建，绝不复用旧场景的 .ply。
+  async function generateAndLoadGaussian({ imageUrl = null, panoramaUrl = null, yaw = null, askBeforeLoad = false }) {
+    if (!imageUrl && !panoramaUrl) { toast.error('没有可用的场景图片，无法生成高斯场景'); return; }
+    const args = { imageUrl, panoramaUrl, yaw, askBeforeLoad };
+    setGaussianModal({ phase: 'generating', label: '准备场景参考图…', pct: 5, args });
+    try {
+      const r = await api.post('/api/director/gaussian', {
+        projectId, ...(imageUrl ? { imageUrl } : { panoramaUrl }), yaw,
+      });
+      const finish = async (result) => {
+        if (askBeforeLoad) {
+          setGaussianModal({ phase: 'ready', result, args });
+          return;
+        }
+        await loadGaussianResult(result);
+        setGaussianModal(null);
+        toast.success('已生成并加载当前场景的 3D 高斯背景');
+      };
+      if (r.done) { await finish(r.result); return; }
+      const jobId = r.jobId;
+      const poll = async () => {
+        let j;
+        try { j = await api.get('/api/director/gaussian?jobId=' + encodeURIComponent(jobId)); }
+        catch (e) { setGaussianModal({ phase: 'error', error: e.message, args }); return; }
+        if (j.phase === 'error' || j.error) {
+          setGaussianModal({ phase: 'error', error: j.error || '生成失败', args });
+        } else if (j.done) {
+          try { await finish(j.result); }
+          catch (e) { setGaussianModal({ phase: 'error', error: '加载高斯场景失败：' + e.message, args }); }
+        } else {
+          const label = j.phase === 'simplify' ? '精简高斯点云，去掉散乱碎点…'
+            : j.phase === 'reconstruct' ? 'SHARP 正在重建 3D 高斯场景（约 20 秒）…' : '裁切当前场景正前方视角…';
+          setGaussianModal({ phase: 'generating', label, pct: j.pct || 20, args });
+          setTimeout(poll, 900);
+        }
+      };
+      setTimeout(poll, 600);
+    } catch (e) {
+      setGaussianModal({ phase: 'error', error: e.message, args });
+    }
+  }
+
+  // 弹框中用户确认加载（askBeforeLoad 分支）
+  async function confirmLoadGaussian() {
+    const result = gaussianModal?.result;
+    try {
+      await loadGaussianResult(result);
+      setGaussianModal(null);
+      toast.success('已加载当前场景的 3D 高斯背景');
+    } catch (e) {
+      toast.error('加载高斯场景失败：' + e.message);
+    }
   }
 
   // 新建工程
@@ -289,6 +399,7 @@ export default function DirectorPage() {
         }
       }
       await applyDocument(d);
+      if (d.panorama?.panorama) framePanoramaView(d);
       setProjectId(id);
     } catch (e) { toast.error(e.message); }
   }
@@ -365,7 +476,8 @@ export default function DirectorPage() {
         rotation: [prop.model.quaternion.x, prop.model.quaternion.y, prop.model.quaternion.z, prop.model.quaternion.w],
         scale: [prop.model.scale.x, prop.model.scale.y, prop.model.scale.z],
         visible: prop.model.visible, color: prop.def.color || '#bdbdbd',
-        ...(prop.def.mount ? { mount: { actor_id: prop.def.mount.actor_id, socket: prop.def.mount.socket } } : {}) });
+        ...(prop.def.mount ? { mount: { actor_id: prop.def.mount.actor_id, socket: prop.def.mount.socket } } : {}),
+        ...(prop.def.model_url ? { model_url: prop.def.model_url } : {}) });
     }
     const cameras = [];
     for (const [id, cam] of camMgrRef.current?.cameras || []) {
@@ -468,6 +580,7 @@ export default function DirectorPage() {
       }
     }
     actorMgrRef.current?.remove(id);
+    sceneRef.current?.select(null);
     setSelectedId(null); setSelectedType(null);
     setDoc({ ...docRef.current }); // 显式刷新列表（不依赖 pushUndo 的副作用）
     sceneRef.current?.render();
@@ -486,7 +599,7 @@ export default function DirectorPage() {
     };
     d.objects.push(def);
     await actorMgrRef.current.add(def);
-    setSelectedId(newId); setSelectedType('actor');
+    selectObject(newId, 'actor');
     sceneRef.current?.render();
   }
 
@@ -501,7 +614,7 @@ export default function DirectorPage() {
       visible: true, color: ACTOR_COLORS[actorCount % ACTOR_COLORS.length], pose: {} };
     d.objects.push(def);
     await actorMgrRef.current.add(def);
-    setSelectedId(id); setSelectedType('actor');
+    selectObject(id, 'actor');
     setAssetModal(null);
     sceneRef.current?.render();
   }
@@ -519,9 +632,13 @@ export default function DirectorPage() {
     const def = { id, kind: 'prop', name: label + ' ' + (d.objects.filter(o => o.kind === 'prop').length + 1),
       geometry_key: geometryKey, position: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1],
       visible: true, color: '#bdbdbd' };
+    // 外部建模产物（sculta 场景 GLB）：geometry_key 以 prop.scene. 开头，model_url 指向项目内 GLB
+    if (String(def.geometry_key).startsWith('prop.scene.') && def.model_url) {
+      def.model_url = '/files/' + def.model_url;
+    }
     d.objects.push(def);
     await propMgrRef.current.add(def);
-    setSelectedId(id); setSelectedType('prop');
+    selectObject(id, 'prop');
     setAssetModal(null);
     sceneRef.current?.render();
   }
@@ -541,6 +658,7 @@ export default function DirectorPage() {
     camMgrRef.current.add(def);
     camMgrRef.current.setActive(id);
     setSelectedId(id); setSelectedType('camera');
+    sceneRef.current?.select(null);
     sceneRef.current?.render();
   }
 
@@ -552,13 +670,76 @@ export default function DirectorPage() {
     const range = clampMoveRange(d, cameraId, null, start, start + 24);
     const move = { id: crypto.randomUUID(), kind, camera_id: cameraId,
       start_frame: range.start_frame, end_frame: range.end_frame, target_id: targetId || null };
+    // 自由曲线：默认 2 个航点（相机当前位置 → 前方 3m），随后进入曲线点选模式
+    if (kind === 'custom') {
+      const cam = (d.cameras || []).find(c => c.id === cameraId);
+      const p0 = cam?.position || [3, 2, 5];
+      move.points = [p0, [p0[0], p0[1], p0[2] - 3]];
+      move.motion = 'linear';
+      move.target_keys = [];
+    }
+    d.camera_moves = d.camera_moves || [];
     d.camera_moves.push(move);
     setSelectedMoveId(move.id); setSelectedType('move');
+    if (kind === 'custom') beginCurvePick(move.id);
     markDirty();
+    setDoc({ ...d }); // 刷新左侧「已添加运镜」列表与底部时间轴运镜条
     syncFrame(currentFrame);
   }
 
-  // 更新运镜属性（起止帧 / 目标对象 / 参数方向）
+  // ── 自由曲线运镜编辑 ─────────────────────────────────────────
+  // 点选模式：在视口点击地面依次添加航点；完成时把航点写回 move.points 并重建曲线预览
+  const [curvePick, setCurvePick] = useState(null); // { moveId, points, tempId }
+  const curveDownRef = useRef(null);
+
+  function beginCurvePick(moveId) {
+    const mv = (docRef.current?.camera_moves || []).find(m => m.id === moveId);
+    if (!mv) return;
+    setCurvePick({ moveId, points: (mv.points || []).map(p => [...p]), tempId: crypto.randomUUID() });
+  }
+
+  // 曲线预览：把 move.points 画成一条青色曲线（复用 PathManager 的 tube 可视化）
+  function rebuildCurvePreview(moveId) {
+    const d = docRef.current;
+    const mv = (d?.camera_moves || []).find(m => m.id === moveId);
+    const oldId = `curve-preview-${moveId}`;
+    pathMgrRef.current?.remove(oldId);
+    if (!mv || !Array.isArray(mv.points) || mv.points.length < 2) { sceneRef.current?.render(); return; }
+    const def = { id: oldId, kind: 'waypoints', target_id: mv.camera_id, points: mv.points,
+      motion: 'linear', start: mv.points[0], end: mv.points[mv.points.length - 1],
+      start_frame: mv.start_frame, end_frame: mv.end_frame };
+    pathMgrRef.current?.add(def);
+    pathMgrRef.current?.show(oldId, true);
+    sceneRef.current?.render();
+  }
+
+  // 曲线点选完成后清理临时预览线（正式预览由 rebuildCurvePreview 重建）
+  function finishCurvePick() {
+    const cp = curvePick;
+    if (!cp) return;
+    if (cp.points.length < 2) { toast.error('至少点击 2 个航点'); return; }
+    pushUndo();
+    const d = docRef.current;
+    const mv = (d.camera_moves || []).find(m => m.id === cp.moveId);
+    if (mv) {
+      mv.points = cp.points.map(p => [...p]);
+      mv.motion = mv.motion || 'linear';
+      if (mv.target_keys && mv.target_keys.length === 0) delete mv.target_keys;
+    }
+    if (cp.tempId) pathMgrRef.current?.remove(cp.tempId);
+    setCurvePick(null);
+    rebuildCurvePreview(cp.moveId);
+    markDirty();
+    setDoc({ ...d });
+    syncFrame(currentFrame);
+  }
+
+  function cancelCurvePick() {
+    if (curvePick?.tempId) pathMgrRef.current?.remove(curvePick.tempId);
+    setCurvePick(null);
+  }
+
+  // 更新运镜属性（起止帧 / 目标对象 / 参数方向 / 曲线航点 / 运动函数）
   function updateMove(id, patch) {
     const d = docRef.current;
     const mv = (d.camera_moves || []).find(m => m.id === id);
@@ -570,6 +751,10 @@ export default function DirectorPage() {
     next.start_frame = range.start_frame;
     next.end_frame = range.end_frame;
     Object.assign(mv, next);
+    // 曲线航点变化：重建曲线预览
+    if (patch.points || patch.start_frame !== undefined || patch.end_frame !== undefined) {
+      rebuildCurvePreview(mv.id);
+    }
     // 触发重渲染：MovePanel 的帧 Input 与底部时间轴运镜条才能同步反映新帧区间
     setDoc({ ...docRef.current });
     markDirty();
@@ -656,12 +841,28 @@ export default function DirectorPage() {
 
   // 删除运镜
   function removeMove(id) {
-    pushUndo();
     const d = docRef.current;
-    if (!d) return;
+    const mv = (d?.camera_moves || []).find(m => m.id === id);
+    if (!d || !mv) return;
+    pushUndo();
     d.camera_moves = (d.camera_moves || []).filter(m => m.id !== id);
-    if (selectedMoveId === id) { setSelectedMoveId(null); setSelectedType(null); }
+    // 清理曲线预览线；若正在为该运镜点选曲线，同时退出点选并移除临时线，避免残留遮罩
+    pathMgrRef.current?.remove(`curve-preview-${id}`);
+    if (curvePick?.moveId === id) {
+      if (curvePick.tempId) pathMgrRef.current?.remove(curvePick.tempId);
+      setCurvePick(null);
+    }
+    if (selectedMoveId === id) {
+      setSelectedMoveId(null);
+      // 回到所属机位：右侧切回机位属性，左侧「已添加运镜」列表继续显示剩余运镜
+      if ((d.cameras || []).some(c => c.id === mv.camera_id)) {
+        setSelectedId(mv.camera_id); setSelectedType('camera'); sceneRef.current?.select(mv.camera_id);
+      } else {
+        setSelectedId(null); setSelectedType(null); sceneRef.current?.select(null);
+      }
+    }
     markDirty();
+    setDoc({ ...d }); // 显式刷新列表/时间轴/属性面板（不依赖撤销栈 tick 触发重渲染）
     syncFrame(currentFrame);
   }
 
@@ -671,6 +872,7 @@ export default function DirectorPage() {
     const d = docRef.current;
     d.objects = d.objects.filter(o => o.id !== id);
     propMgrRef.current?.remove(id);
+    sceneRef.current?.select(null);
     setSelectedId(null); setSelectedType(null);
     markDirty();
     setDoc({ ...docRef.current });
@@ -686,6 +888,10 @@ export default function DirectorPage() {
     d.camera_cuts = (d.camera_cuts || []).filter(c => c.camera_id !== id);
     if (d.default_camera_id === id) d.default_camera_id = d.cameras[0]?.id || null;
     camMgrRef.current?.remove(id);
+    // 清理该机位运镜的曲线预览线
+    for (const pid of [...(pathMgrRef.current?.paths?.keys() || [])]) {
+      if (pid.startsWith(`curve-preview-`)) pathMgrRef.current?.remove(pid);
+    }
     if (cameraPreview) { sceneRef.current.renderCamera = null; setCameraPreview(false); sceneRef.current.controls.enabled = true; setPreviewCamId(null); }
     if (camMgrRef.current?.gizmoGroup) camMgrRef.current.gizmoGroup.visible = !cameraPreview;
     setSelectedId(null); setSelectedType(null);
@@ -893,6 +1099,67 @@ export default function DirectorPage() {
     setPathPick(null);
   }
 
+  // 曲线点选：视口点击地面添加航点（与寻路点选同样的交互）
+  useEffect(() => {
+    if (!curvePick) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onDown = (e) => { curveDownRef.current = [e.clientX, e.clientY]; };
+    const onClick = (e) => {
+      const down = curveDownRef.current;
+      curveDownRef.current = null;
+      if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return; // 拖拽转视角不算拾取
+      const scene = sceneRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const ndcX = (e.clientX - rect.left) / rect.width * 2 - 1;
+      const ndcY = -((e.clientY - rect.top) / rect.height * 2 - 1);
+      const hit = scene?.pickGround?.(ndcX, ndcY, 0);
+      if (!hit) return;
+      const points = [...curvePick.points, hit];
+      // 实时预览：移除旧临时线，画新线
+      pathMgrRef.current?.remove(curvePick.tempId);
+      const def = { id: curvePick.tempId, kind: 'waypoints', target_id: 'curve-pick', points,
+        motion: 'linear', start: points[0], end: points[points.length - 1],
+        start_frame: 0, end_frame: 0 };
+      pathMgrRef.current?.add(def);
+      pathMgrRef.current?.show(curvePick.tempId, true);
+      setCurvePick({ ...curvePick, points });
+      scene.render();
+    };
+    canvas.addEventListener('mousedown', onDown);
+    canvas.addEventListener('click', onClick);
+    return () => { canvas.removeEventListener('mousedown', onDown); canvas.removeEventListener('click', onClick); };
+  }, [curvePick]);
+
+  // 画布点选 3D 物品（角色/道具）→ 选中并挂上 XYZ 位移拖动框；
+  // 路径/曲线点选与机位预览时停用，拖拽转视角（位移 > 5px）不算点选。
+  useEffect(() => {
+    if (pathPick || curvePick || cameraPreview) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let down = null;
+    const onDown = (e) => { down = [e.clientX, e.clientY]; };
+    const onClick = (e) => {
+      if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) { down = null; return; }
+      down = null;
+      const scene = sceneRef.current;
+      if (!scene || scene.wasTransformDragging?.()) return;
+      const rect = canvas.getBoundingClientRect();
+      const ndcX = (e.clientX - rect.left) / rect.width * 2 - 1;
+      const ndcY = -((e.clientY - rect.top) / rect.height * 2 - 1);
+      const id = scene.pickObject?.(ndcX, ndcY);
+      if (!id) return;
+      const obj = (docRef.current?.objects || []).find(o => o.id === id);
+      if (obj) {
+        if (obj.kind === 'actor' || obj.kind === 'prop') setLeftTab(obj.kind === 'actor' ? 'actors' : 'props');
+        selectObject(obj.id, obj.kind);
+      }
+    };
+    canvas.addEventListener('mousedown', onDown);
+    canvas.addEventListener('click', onClick);
+    return () => { canvas.removeEventListener('mousedown', onDown); canvas.removeEventListener('click', onClick); };
+  }, [pathPick, curvePick, cameraPreview]);
+
   // 打开分镜参考帧清单：每个切镜给一帧（导出/预演抽帧用）
   function openShotRefs() {
     (async () => {
@@ -903,8 +1170,9 @@ export default function DirectorPage() {
   }
 
   // 「从分镜生成」弹框：打开时加载 infinite 项目列表，选择项目后列出其分镜供勾选
+  // 两步流程：step='shot' 选来源项目/章节/分镜（单选）→ step='mode' 选择生成模式（全景/模型道具）
   function openShotPicker() {
-    setShotPicker({ projectId: '', projects: [], shots: [], chapters: [], chapter: '', selected: new Set(), loading: false });
+    setShotPicker({ projectId: '', projects: [], shots: [], chapters: [], chapter: '', selected: new Set(), loading: false, step: 'shot', mode: null });
     api.get('/api/projects?type=agent&pageSize=100')
       .then(r => setShotPicker(p => (p ? { ...p, projects: r?.items || [] } : p)))
       .catch(() => {});
@@ -912,7 +1180,7 @@ export default function DirectorPage() {
 
   // 弹框内切换来源项目：加载该项目的分镜 + 章节（按章节过滤）
   async function loadPickerShots(pid) {
-    setShotPicker(p => ({ ...p, projectId: pid, shots: [], chapters: [], chapter: '', loading: true, selected: new Set() }));
+    setShotPicker(p => ({ ...p, projectId: pid, shots: [], chapters: [], chapter: '', loading: true, selected: new Set(), step: 'shot', mode: null }));
     if (!pid) return;
     try {
       const [shots, chs] = await Promise.all([
@@ -927,7 +1195,7 @@ export default function DirectorPage() {
 
   // 选择章节：切换章节后清空已选分镜（一次只选一镜）
   function pickerSelectChapter(key) {
-    setShotPicker(p => (p ? { ...p, chapter: key, selected: new Set() } : p));
+    setShotPicker(p => (p ? { ...p, chapter: key, selected: new Set(), step: 'shot', mode: null } : p));
   }
 
   // 单选分镜：点已选中的则取消选择，否则切换到该分镜
@@ -941,23 +1209,158 @@ export default function DirectorPage() {
     });
   }
 
+  // 弹框步骤切换：选完分镜 → 进入模式选择（默认模型道具模式）
+  function pickerGoMode() {
+    setShotPicker(p => {
+      if (!p || !p.selected?.size) return p;
+      return { ...p, step: 'mode', mode: p.mode || 'model' };
+    });
+  }
+  function pickerBackToShots() {
+    setShotPicker(p => (p ? { ...p, step: 'shot' } : p));
+  }
+  function pickerSetMode(mode) {
+    setShotPicker(p => (p ? { ...p, mode } : p));
+  }
+
+  // 全景朝向：让全景图中心（场景参考图正前方）对准默认机位的视线方向（水平面）
+  function panoramaYawForDocument(d) {
+    const cams = d?.cameras || [];
+    const cam = cams.find(c => c.id === d.default_camera_id) || cams[0];
+    if (!cam?.position) return null;
+    let target = null;
+    const t = cam.camera_target;
+    if (t?.mode === 'point' && Array.isArray(t.point)) target = t.point;
+    else if (t?.mode === 'object' && t.target_id) {
+      const o = (d.objects || []).find(o => o.id === t.target_id);
+      target = o?.position || null;
+    }
+    if (!target) target = [0, 1, 0];
+    const dx = target[0] - cam.position[0];
+    const dz = target[2] - cam.position[2];
+    if (Math.hypot(dx, dz) < 1e-4) return null;
+    return Math.atan2(-dz, dx);
+  }
+
+  // 全景模式编辑器取景：把轨道相机移到人物群眼睛高度、约 3 米处（朝向沿用默认机位方向）
+  function framePanoramaView(d) {
+    const s = sceneRef.current;
+    if (!s || !d?.panorama?.panorama) return;
+    const actors = (d.objects || []).filter(o => o.kind === 'actor' && o.visible !== false);
+    if (!actors.length) return;
+    const cx = actors.reduce((sum, o) => sum + (o.position?.[0] || 0), 0) / actors.length;
+    const cz = actors.reduce((sum, o) => sum + (o.position?.[2] || 0), 0) / actors.length;
+    // 取景方向优先站到角色正面（角色默认朝 +Z，按 rotation 四元数算前进方向），再退回默认机位方向
+    let dir = null;
+    let fx = 0, fz = 0;
+    for (const o of actors) {
+      const [qx, qy, qz, qw] = Array.isArray(o.rotation) ? o.rotation : [0, 0, 0, 1];
+      fx += 2 * (qx * qz + qw * qy);
+      fz += 1 - 2 * (qx * qx + qy * qy);
+    }
+    if (Math.hypot(fx, fz) > 0.2) dir = [fx, fz];
+    if (!dir) {
+      const cams = d.cameras || [];
+      const cam = cams.find(c => c.id === d.default_camera_id) || cams[0];
+      if (cam?.position) {
+        const dx = cam.position[0] - cx, dz = cam.position[2] - cz;
+        if (Math.hypot(dx, dz) > 0.2) dir = [dx, dz];
+      }
+    }
+    s.frameActorsForPanorama(actors.map(o => ({ position: o.position || [0, 0, 0] })), dir);
+  }
+
   // 从分镜审查数据自动搭建场景：只导入勾选的分镜（角色/道具资产 + 机位景别 + 运镜描述）
+  // mode='model'（模型道具模式）：服务端经 sculta 识图建模（GLB）注入文档（prop.scene.* 道具）
+  // mode='panorama'（场景图全景模式）：不建白模场景；导入后再用场景图生成 360° 全景图当环境背景 + 白模人物
   async function confirmShotImport() {
     const p = shotPicker;
     if (!p?.projectId) { toast.error('请先选择来源项目'); return; }
     if (!p.selected.size) { toast.error('请先选择一个分镜'); return; }
+    const mode = p.mode || 'model';
     if (importing) return;
     setImporting(true);
     try {
-      const qs = new URLSearchParams({ projectId: p.projectId, shotIds: [...p.selected].join(',') });
+      // 「使用高斯场景」先按全景模式生成文档与全景图，再现场重建并加载 3D 高斯
+      const apiMode = mode === 'gaussian' ? 'panorama' : mode;
+      const qs = new URLSearchParams({ projectId: p.projectId, shotIds: [...p.selected].join(','), mode: apiMode });
       if (p.chapter) qs.set('chapter', p.chapter);
       const res = await api.get('/api/director/import-shots?' + qs.toString());
       const d = res?.document;
       if (!d) throw new Error(res?.error || '生成失败');
+      // 场景建模产物：model_url 加 /files/ 前缀供浏览器加载
+      for (const o of d.objects || []) {
+        if (o.kind === 'prop' && o.model_url && !String(o.model_url).startsWith('/')) {
+          o.model_url = '/files/' + o.model_url;
+        }
+      }
       pushUndo();
       await applyDocument(d);
       markDirty();
       setShotPicker(null);
+
+      if (apiMode !== 'panorama') {
+        const sm = res?.meta?.scene_models;
+        toast.success(sm?.length ? `已导入分镜，场景建模 ${sm.length} 个：${sm.join('、')}` : '已从分镜生成场景');
+        // 导入即落盘：自动保存工程，避免「未保存修改」提示一直挂着（用户后续手动编辑仍会触发）
+        try { await saveProject(); } catch { /* 保存失败不阻塞导入结果 */ }
+        return;
+      }
+
+      // ── 使用高斯场景：直接用分镜场景参考图重建精简 3D 高斯，跳过 360° 全景生成 ──
+      if (mode === 'gaussian') {
+        const scene = (res?.meta?.scene_assets || [])[0];
+        if (!scene?.image_path) {
+          toast.error('所选分镜没有场景参考图，无法直接生成高斯场景');
+          return;
+        }
+        const imageUrl = '/files/projects/' + p.projectId + '/'
+          + String(scene.image_path).split('/').map(encodeURIComponent).join('/');
+        toast.info(`已导入分镜，正在按场景参考图「${scene.name || '场景'}」直接生成 3D 高斯场景…`);
+        await generateAndLoadGaussian({ imageUrl });
+        try { await saveProject(); } catch { /* 保存失败不阻塞导入结果 */ }
+        return;
+      }
+
+      // ── 场景图全景模式：用分镜场景图生成 360° 全景图（Qwen 2.1 Pano360 LoRA），生成完自动应用为环境背景 ──
+      const scenes = res?.meta?.scene_assets || [];
+      const scene = scenes[0];
+      if (!scene) {
+        toast.error('已导入白模人物与机位，但所选分镜没有带图的场景资产，无法生成场景全景图');
+        try { await saveProject(); } catch { /* ignore */ }
+        return;
+      }
+      toast.info(`已导入分镜，正在用场景图「${scene.name || '场景'}」生成 360° 全景图，请稍候…`);
+      setPanoBusy(true);
+      try {
+        const pano = await api.post('/api/director/panorama', { projectId: p.projectId, assetId: scene.id });
+        const rel = String(pano?.panorama || '');
+        if (!rel) throw new Error('全景接口未返回全景图路径');
+        const url = rel.startsWith('/') ? rel : '/files/' + rel;
+        const cur = docRef.current || d;
+        const nd = {
+          ...cur,
+          panorama: {
+            assetId: pano?.assetId || scene.id,
+            name: pano?.name || scene.name || '场景',
+            panorama: url,
+            width: pano?.width || 2048,
+            height: pano?.height || 1024,
+            description: pano?.description || '',
+            ...(Number.isFinite(panoramaYawForDocument(cur)) ? { yaw: panoramaYawForDocument(cur) } : {}),
+          },
+        };
+        await applyDocument(nd);
+        framePanoramaView(nd);
+        markDirty();
+        await saveProject();
+        toast.success('场景 360° 全景图已生成并应用，白模人物已放入场景');
+      } catch (e) {
+        toast.error('场景全景图生成失败：' + e.message + '（已保留导入的白模人物与机位）');
+        try { await saveProject(); } catch { /* ignore */ }
+      } finally {
+        setPanoBusy(false);
+      }
     } catch (e) {
       toast.error('从分镜生成失败：' + e.message);
     } finally {
@@ -1034,10 +1437,18 @@ export default function DirectorPage() {
       if (camMgrRef.current?.gizmoGroup) camMgrRef.current.gizmoGroup.visible = false;
       // 隐藏选中高亮（编辑辅助不进预览画面）
       scene.setSelectionVisible(false);
+      // 隐藏曲线预览线（编辑辅助不进预览画面）
+      for (const pid of [...(pathMgrRef.current?.paths?.keys() || [])]) {
+        if (pid.startsWith('curve-preview-')) pathMgrRef.current?.show(pid, false);
+      }
     } else {
       setPreviewCamId(null);
       if (camMgrRef.current?.gizmoGroup) camMgrRef.current.gizmoGroup.visible = true;
       scene.setSelectionVisible(true);
+      // 恢复曲线预览线
+      for (const pid of [...(pathMgrRef.current?.paths?.keys() || [])]) {
+        if (pid.startsWith('curve-preview-')) pathMgrRef.current?.show(pid, true);
+      }
     }
     // 预览模式：渲染机位真实视角，禁用轨道控制（拖动导演相机对预览无意义）
     const cam = next ? camDef?._three || null : null;
@@ -1065,9 +1476,11 @@ export default function DirectorPage() {
     scene.render();
   }
 
-  // 导出静帧（记入导出版本历史）
-  async function exportFrame() {
+  // 导出分镜帧（记入导出版本历史）：frameOverride 指定时先同步到该帧再导出，缺省用当前帧
+  async function exportFrame(frameOverride) {
     const scene = sceneRef.current;
+    const frame = Number.isFinite(frameOverride) ? frameOverride : currentFrame;
+    if (frame !== currentFrame) syncFrame(frame);
     // 导出自动进入机位预览：画面 = 导演台机位视角（切镜跟随），导出完自动退出
     const autoPreview = !cameraPreview;
     if (autoPreview) toggleCameraPreview(true);
@@ -1080,7 +1493,7 @@ export default function DirectorPage() {
     let blob = null;
     if (gizmos) gizmos.visible = false; // 导出成品不出现相机模型/视场锥
     try {
-      blob = await exporter.exportFrame(currentFrame, RESOLUTIONS[exportRes]?.[exportRatio], depth);
+      blob = await exporter.exportFrame(frame, RESOLUTIONS[exportRes]?.[exportRatio], depth);
     } finally {
       if (autoPreview) toggleCameraPreview(false); // 自动进入的预览，导出后退出
       if (gizmos) gizmos.visible = !cameraPreview;
@@ -1088,9 +1501,9 @@ export default function DirectorPage() {
     const d = docRef.current;
     d.exports = d.exports || [];
     const n = d.exports.length + 1;
-    d.exports.push({ kind: 'still', frame: currentFrame, savedAt: new Date().toISOString(), name: `静帧 v${n}（${exportRes}·${exportRatio}·${depth ? 'depth' : '常规'}）` });
+    d.exports.push({ kind: 'still', frame, savedAt: new Date().toISOString(), name: `分镜帧 v${n}（${exportRes}·${exportRatio}·${depth ? 'depth' : '常规'}）` });
     markDirty();
-    downloadBlob(blob, `frame_${currentFrame}-v${n}-${exportRes}-${exportRatio}-${depth ? 'depth' : 'color'}.png`);
+    downloadBlob(blob, `shot_${frame}-v${n}-${exportRes}-${exportRatio}-${depth ? 'depth' : 'color'}.png`);
   }
 
   // 导出工程 JSON
@@ -1195,10 +1608,37 @@ export default function DirectorPage() {
     return () => document.removeEventListener('mousedown', handler);
   }, [demoOpen, exportOpen]);
 
-  // 选中对象
+  // 角色/道具被挪动后，让注视它的机位跟着平移并刷新相机/gizmo，保持原取景关系
+  function syncCamsWithObject(id, delta) {
+    const mgr = camMgrRef.current;
+    if (!mgr || !id || !delta) return;
+    const moved = shiftCamsWithObject(mgr.all(), id, delta);
+    if (!moved.length) return;
+    const scene = sceneRef.current;
+    const fr = scene?.currentFrame || 0;
+    // 与 syncFrame 一致：当前帧有运镜时按运镜副本应用，避免拖动途中把预览打回机位基准位姿
+    const d = docRef.current;
+    const { resolveMoves } = classesRef.current || {};
+    const resolved = resolveMoves && d
+      ? resolveMoves(d.camera_moves || [], d.cameras || [], d.objects || [], d.duration_frames || 96) : [];
+    for (const cam of moved) {
+      const move = resolved.find(m => m.camera_id === cam.id && fr >= m.start_frame && fr <= m.end_frame);
+      if (move) {
+        const tmp = { ...cam };
+        mgr.applyMove(tmp, fr, move);
+        mgr._apply(tmp, fr);
+      } else {
+        mgr._apply(cam, fr);
+      }
+    }
+    scene?.requestRender?.();
+  }
+
+  // 选中对象（挂到角色骨骼的道具由 mountSync 每帧覆盖位置，不挂位移拖动框；缩放滑块仍可用）
   function selectObject(id, type) {
     setSelectedId(id); setSelectedType(type);
-    sceneRef.current?.select(id);
+    const mp = type === 'prop' ? propMgrRef.current?.get(id) : null;
+    sceneRef.current?.select(id, { allowGizmo: !mp?.def?.mount });
   }
 
   // ── 场景（灯光 / 画幅）──
@@ -1426,11 +1866,17 @@ export default function DirectorPage() {
   const loadingOverlay = loading
     ? <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg)] text-[var(--fg-4)]">加载导演台...</div>
     : null;
+  const panoBusyOverlay = panoBusy
+    ? <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 rounded-full border border-[var(--line)] bg-[var(--panel-2)] px-4 py-1.5 text-xs text-[var(--fg)] shadow-lg pointer-events-none">正在生成场景 360° 全景图…</div>
+    : null;
 
   const selectedActor = selectedType === 'actor' ? actorMgrRef.current?.get(selectedId) : null;
   const selectedProp = selectedType === 'prop' ? propMgrRef.current?.get(selectedId) : null;
   const selectedCam = selectedType === 'camera' ? camMgrRef.current?.get(selectedId) : null;
   const selectedMove = selectedType === 'move' ? (doc?.camera_moves || []).find(m => m.id === selectedMoveId) : null;
+  // 左侧「运镜」tab 的当前机位：选中机位或选中某条运镜（selectedId 仍指向所属机位）时都展示「已添加运镜」列表，便于添加后直接删除
+  const moveListCamId = (selectedType === 'camera' || selectedType === 'move')
+    && (doc?.cameras || []).some(c => c.id === selectedId) ? selectedId : null;
   // 当前帧生效的镜头段机位（无段覆盖即主镜头）：非当前镜头的运镜条淡化，避免视觉混乱
   const activeShotCamId = doc
     ? (cutSegments(doc).find(c => currentFrame >= c.frame && currentFrame < c.end_frame)?.camera_id || doc.default_camera_id)
@@ -1442,6 +1888,7 @@ export default function DirectorPage() {
       <div className="flex items-center gap-3 px-4 py-2 bg-[var(--panel-2)] border-b border-[var(--line)] shrink-0">
         <Button size="sm" variant="flat" onClick={() => { window.location.href = '/?mode=projects'; }}>← 返回</Button>
         <span className="text-base font-semibold whitespace-nowrap shrink-0">3D 导演台</span>
+        {doc?.panorama?.panorama && <span className="text-xs px-2 py-0.5 rounded-full bg-[#22D3EE]/15 text-[#0891B2] whitespace-nowrap" title="当前工程使用 360° 全景图作为场景背景（场景图全景模式）">场景全景</span>}
         {dirty && <span className="shrink-0 whitespace-nowrap text-xs px-2 py-0.5 rounded-full bg-[#F59E0B]/20 text-[#F59E0B]">未保存修改</span>}
         <Button size="sm" variant="flat" isDisabled={undoStackRef.current.length === 0} onClick={undo} title="撤销 (Ctrl+Z)">↶ 上一步</Button>
         <Button size="sm" variant="flat" isDisabled={redoStackRef.current.length === 0} onClick={redo} title="重做 (Ctrl+Shift+Z)">↷ 下一步</Button>
@@ -1484,7 +1931,7 @@ export default function DirectorPage() {
                 onClick={() => loadDemo('yoga')}>两人瑜伽</button>
               <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-white/[0.06]"
                 onClick={() => loadDemo('waypoints')}>寻路 Demo</button>
-              <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-default-100"
+              <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-white/[0.06]"
                 onClick={() => loadDemo('camerapath')} title="环绕主镜头 → 近景特写（推/升/跟）">镜头寻路 Demo</button>
             </div>
           )}
@@ -1499,6 +1946,8 @@ export default function DirectorPage() {
                 onClick={() => { setExportOpen(false); setExportPreviewOpen(true); }}>导出预演</button>
               <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-white/[0.06]"
                 onClick={() => { setExportOpen(false); exportFrame(); }}>导出静帧</button>
+              <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-white/[0.06]"
+                onClick={() => { setExportOpen(false); openShotRefs(); }}>导出分镜帧</button>
               <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-white/[0.06]"
                 onClick={() => { setExportOpen(false); setHistoryOpen(true); }}>布景历史</button>
               <button className="w-full px-3 py-1.5 text-left text-sm hover:bg-white/[0.06]"
@@ -1544,7 +1993,7 @@ export default function DirectorPage() {
                         <span className="block w-4 h-4 rounded-full border border-white/30" style={{ background: o.color || '#bdbdbd' }} />
                       </label>
                       <button type="button" className="flex-1 text-left py-1.5 truncate"
-                        onClick={() => { setSelectedId(o.id); setSelectedType('actor'); }}>{o.name}</button>
+                        onClick={() => selectObject(o.id, 'actor')}>{o.name}</button>
                       <button type="button" className="text-[#EF4444] hover:text-[#FF6B6B] px-1 text-xs" title={'删除 ' + o.name}
                         onClick={() => deleteActor(o.id)}>✕</button>
                     </div>
@@ -1562,7 +2011,7 @@ export default function DirectorPage() {
                     <div key={o.id} className={`flex items-center gap-1 rounded text-sm ${selectedType === 'prop' && selectedId === o.id ? 'bg-[#22D3EE]/20 text-[#22D3EE]' : 'text-[var(--fg)] hover:bg-white/[0.05]'}`}>
                       <span className="inline-block w-2 h-2 rounded-full shrink-0" style={{ background: o.color || '#bdbdbd' }} />
                       <button type="button" className="flex-1 text-left py-1.5 truncate"
-                        onClick={() => { setSelectedId(o.id); setSelectedType('prop'); selectObject(o.id, 'prop'); }}>{o.name}</button>
+                        onClick={() => selectObject(o.id, 'prop')}>{o.name}</button>
                       <button type="button" className="text-[#EF4444] hover:text-[#FF6B6B] px-1 text-xs" title={'删除 ' + o.name}
                         onClick={() => deleteProp(o.id)}>✕</button>
                     </div>
@@ -1643,11 +2092,11 @@ export default function DirectorPage() {
                 {visibleCameras.length === 0 && <div className="text-xs text-[var(--fg-3)]">没有匹配的对象</div>}
                 {visibleCameras.map(cam => (
                   <div key={cam.id} onClick={() => selectObject(cam.id, 'camera')}
-                    className={`text-sm p-2 rounded-lg cursor-pointer ${selectedId === cam.id && selectedType === 'camera' ? 'bg-[#22D3EE]/20 text-[#22D3EE]' : 'bg-white/[0.035] hover:bg-white/[0.09]'}`}>
+                    className={`text-sm p-2 rounded-lg cursor-pointer ${moveListCamId === cam.id ? 'bg-[#22D3EE]/20 text-[#22D3EE]' : 'bg-white/[0.035] hover:bg-white/[0.09]'}`}>
                     {cam.name || cam.id.slice(0, 8)}
                   </div>
                 ))}
-                {selectedId && selectedType === 'camera' && (
+                {moveListCamId && (
                   <div className="space-y-1">
                     <div className="text-xs text-[var(--fg-3)] mt-2">添加运镜到当前相机（起点＝当前帧）</div>
                     {MOVE_GROUPS.map(group => (
@@ -1656,7 +2105,7 @@ export default function DirectorPage() {
                         <div className="flex flex-wrap gap-1">
                           {MOVE_PRESETS.filter(m => m.group === group).map(m => (
                             <Chip key={m.id} variant="flat" size="sm"
-                              onClick={() => addMove(selectedId, m.id, m.subject ? (doc?.objects || []).find(o => o.kind === 'actor')?.id : undefined)}>
+                              onClick={() => addMove(moveListCamId, m.id, m.subject ? (doc?.objects || []).find(o => o.kind === 'actor')?.id : undefined)}>
                               {MOVE_LABELS[m.id] || m.id}
                             </Chip>
                           ))}
@@ -1665,10 +2114,10 @@ export default function DirectorPage() {
                     ))}
                     <div className="pt-2 border-t border-[var(--line)]">
                       <div className="text-xs text-[var(--fg-3)] mb-1">已添加运镜</div>
-                      {(doc?.camera_moves || []).filter(mv => mv.camera_id === selectedId).length === 0 && (
+                      {(doc?.camera_moves || []).filter(mv => mv.camera_id === moveListCamId).length === 0 && (
                         <div className="text-xs text-[var(--fg-4)]">暂无</div>
                       )}
-                      {(doc?.camera_moves || []).filter(mv => mv.camera_id === selectedId).map(mv => (
+                      {(doc?.camera_moves || []).filter(mv => mv.camera_id === moveListCamId).map(mv => (
                         <div key={mv.id} className="flex items-center gap-1 text-xs px-1 py-0.5">
                           <span className="flex-1 truncate">{MOVE_LABELS[mv.kind] || mv.kind} · {mv.start_frame}–{mv.end_frame} 帧</span>
                           <button type="button" className="text-[#EF4444] hover:underline" onClick={() => removeMove(mv.id)}>删除</button>
@@ -1722,7 +2171,6 @@ export default function DirectorPage() {
             <div className="absolute top-2 left-2 flex gap-2 pointer-events-auto">
               <Button size="sm" variant="flat" color={showPaths ? 'primary' : 'default'} onClick={togglePaths}>行动路径</Button>
               <Button size="sm" variant="flat" onClick={() => setLeftTab('newpath')}>+ 新建行动路径</Button>
-              <Button size="sm" variant="flat" onClick={openShotRefs}>分镜帧</Button>
             </div>
             {pathPick && (
               <div className="absolute top-12 left-2 rounded-lg bg-[var(--panel-2)] border border-[var(--line)] p-2 space-y-1 max-w-56 pointer-events-auto">
@@ -1730,6 +2178,15 @@ export default function DirectorPage() {
                 <div className="flex gap-1">
                   <Button size="sm" variant="flat" color="primary" isDisabled={pathPick.points.length < 2} onClick={finishPathPick}>完成</Button>
                   <Button size="sm" variant="flat" onClick={cancelPathPick}>取消</Button>
+                </div>
+              </div>
+            )}
+            {curvePick && (
+              <div className="absolute top-12 left-2 rounded-lg bg-[var(--panel-2)] border border-[var(--line)] p-2 space-y-1 max-w-56 pointer-events-auto">
+                <div className="text-[11px]">运镜曲线点选：已点 {curvePick.points.length} 个（≥2 可完成）<br /><span className="text-[var(--fg-4)]">点击地面依次添加航点，拖拽可转视角</span></div>
+                <div className="flex gap-1">
+                  <Button size="sm" variant="flat" color="primary" isDisabled={curvePick.points.length < 2} onClick={finishCurvePick}>完成</Button>
+                  <Button size="sm" variant="flat" onClick={cancelCurvePick}>取消</Button>
                 </div>
               </div>
             )}
@@ -1754,9 +2211,9 @@ export default function DirectorPage() {
             <div className="flex items-center gap-2 mb-2">
               <Button size="sm" variant="flat" onClick={togglePlay}>{playing ? '暂停' : '播放'}</Button>
               <Button size="sm" variant="flat" color="primary" onClick={recordCurrentKeyframe} title="记录选中对象在当前帧的值（角色=姿态/道具=位置/相机=焦距）">记录关键帧</Button>
-              <span className="text-sm text-default-500">帧 {currentFrame} / {doc?.duration_frames || 96}</span>
+              <span className="text-sm text-[var(--fg-3)]">帧 {currentFrame} / {doc?.duration_frames || 96}</span>
               <NumberField className="w-24 shrink-0" label="总帧数" value={doc?.duration_frames || 96} onCommit={v => updateDuration(v)} />
-              <span className="text-[10px] text-default-400 whitespace-nowrap">运镜条：拖中间移动 · 拖两端改时长</span>
+              <span className="text-[10px] text-[var(--fg-4)] whitespace-nowrap">运镜条：拖中间移动 · 拖两端改时长</span>
               <input type="range" min={0} max={doc?.duration_frames || 96} value={currentFrame}
                 onChange={e => onFrameChange(parseInt(e.target.value))}
                 className="flex-1 accent-[#22D3EE]" />
@@ -1832,8 +2289,13 @@ export default function DirectorPage() {
               <ActorPanel actor={selectedActor} onChange={(prop, val) => {
                 // 先写回 doc 并触发重渲染：否则受控滑块/输入框的 value 不更新，拖动即弹回（控件看起来失灵）
                 const obj = (docRef.current?.objects || []).find(o => o.id === selectedId);
+                let camDelta = null;
                 if (obj) {
-                  if (prop === 'position') obj.position = val;
+                  if (prop === 'position') {
+                    const prev = Array.isArray(obj.position) ? obj.position : [0, 0, 0];
+                    camDelta = [val[0] - (prev[0] || 0), val[1] - (prev[1] || 0), val[2] - (prev[2] || 0)];
+                    obj.position = val;
+                  }
                   if (prop === 'rotation') obj.rotation = val;
                   if (prop === 'scale') obj.scale = val;
                   if (prop === 'color') obj.color = val;
@@ -1841,7 +2303,10 @@ export default function DirectorPage() {
                   if (prop === 'pose') obj.pose = val;
                   setDoc({ ...docRef.current });
                 }
-                if (prop === 'position') actorMgrRef.current.setPosition(selectedId, val);
+                if (prop === 'position') {
+                  actorMgrRef.current.setPosition(selectedId, val);
+                  syncCamsWithObject(selectedId, camDelta);
+                }
                 if (prop === 'rotation') actorMgrRef.current.setRotation(selectedId, val);
                 if (prop === 'scale') actorMgrRef.current.setScale(selectedId, val);
                 if (prop === 'color') actorMgrRef.current.setColor(selectedId, val);
@@ -1870,22 +2335,29 @@ export default function DirectorPage() {
                   sceneRef.current?.render();
                   return;
                 }
-                if (field === 'position') propMgrRef.current.setPosition(selectedId, val);
-                if (field === 'rotation') propMgrRef.current.setRotation(selectedId, val);
-                if (field === 'scale') propMgrRef.current.setScale(selectedId, val);
-                if (field === 'color') propMgrRef.current.setColor(selectedId, val);
-                if (field === 'visible') propMgrRef.current.setVisible(selectedId, val);
-                // 同步写回工程文档（与角色面板一致）：否则保存/导出/撤销链路里位置还是旧值，
-                // 界面刷新后输入框会弹回旧数值
+                // 与 ActorPanel 一致：先写回 doc 并刷新 React，受控滑块/输入框才不会拖动即弹回
                 const obj = (docRef.current?.objects || []).find(o => o.id === selectedId);
-                if (obj) {
-                  if (field === 'position') obj.position = val;
+                let camDelta = null;
+                if (obj && field !== 'mount') {
+                  if (field === 'position') {
+                    const prev = Array.isArray(obj.position) ? obj.position : [0, 0, 0];
+                    camDelta = [val[0] - (prev[0] || 0), val[1] - (prev[1] || 0), val[2] - (prev[2] || 0)];
+                    obj.position = val;
+                  }
                   if (field === 'rotation') obj.rotation = val;
                   if (field === 'scale') obj.scale = val;
                   if (field === 'color') obj.color = val;
                   if (field === 'visible') obj.visible = val;
                   setDoc({ ...docRef.current });
                 }
+                if (field === 'position') {
+                  propMgrRef.current.setPosition(selectedId, val);
+                  syncCamsWithObject(selectedId, camDelta);
+                }
+                if (field === 'rotation') propMgrRef.current.setRotation(selectedId, val);
+                if (field === 'scale') propMgrRef.current.setScale(selectedId, val);
+                if (field === 'color') propMgrRef.current.setColor(selectedId, val);
+                if (field === 'visible') propMgrRef.current.setVisible(selectedId, val);
                 markDirty();
                 sceneRef.current?.render();
               }} onDelete={() => deleteProp(selectedId)} />
@@ -1920,6 +2392,45 @@ export default function DirectorPage() {
                 camMgrRef.current.applyPreset(selectedCam, presetId, subject.id);
                 markDirty();
                 syncFrame(currentFrame);
+              }} onCaptureCurrent={() => {
+                // 取当前编辑视角：把 OrbitControls 相机位姿写回机位定义（自由视角模式）
+                const cam3 = sceneRef.current?.camera;
+                if (!cam3) return;
+                pushUndo();
+                selectedCam.position = [cam3.position.x, cam3.position.y, cam3.position.z];
+                selectedCam.rotation = [cam3.quaternion.x, cam3.quaternion.y, cam3.quaternion.z, cam3.quaternion.w];
+                selectedCam.orientation_mode = 'free';
+                setDoc({ ...docRef.current });
+                camMgrRef.current._apply(selectedCam, currentFrame);
+                markDirty();
+                sceneRef.current?.render();
+              }} onAimActor={() => {
+                // 对准角色：保持当前视线方向与到主体的距离，把机位重新摆到角色正对位置（look_at + object）
+                const actors = (doc?.objects || []).filter(o => o.kind === 'actor');
+                if (!actors.length) { toast.error('场景里还没有角色，无法对准'); return; }
+                const three = selectedCam._three;
+                const basePos = selectedCam.position || [3, 2, 5];
+                const p = three?.position || { x: basePos[0], y: basePos[1], z: basePos[2] };
+                // 优先当前注视的角色；目标不是角色时取离机位最近的演员
+                let actor = actors.find(a => a.id === selectedCam.camera_target?.target_id);
+                if (!actor) {
+                  let bestD = Infinity;
+                  for (const a of actors) {
+                    const ap = a.position || [0, 0, 0];
+                    const d = Math.hypot((ap[0] || 0) - p.x, (ap[1] || 0) + AIM_TARGET_HEIGHT - p.y, (ap[2] || 0) - p.z);
+                    if (d < bestD) { bestD = d; actor = a; }
+                  }
+                }
+                if (!actor) return;
+                const ap = actor.position || [0, 0, 0];
+                pushUndo();
+                const forward = cameraForward(selectedCam);
+                const distance = Math.hypot((ap[0] || 0) - p.x, (ap[1] || 0) + AIM_TARGET_HEIGHT - p.y, (ap[2] || 0) - p.z);
+                reaimCameraAtActor(selectedCam, actor, { forward, distance });
+                camMgrRef.current._apply(selectedCam, currentFrame);
+                setDoc({ ...docRef.current });
+                markDirty();
+                sceneRef.current?.render();
               }} />
               <KeyframeSection targetId={selectedId} doc={doc} currentFrame={currentFrame} recordProperty="focal_length_mm" recordLabel="焦距"
                 onRecord={() => recordKey(selectedId, 'focal_length_mm', selectedCam.focal_length_mm || 50)}
@@ -1934,6 +2445,7 @@ export default function DirectorPage() {
               duration={doc?.duration_frames || 96}
               onChange={(patch) => updateMove(selectedMove.id, patch)}
               onDelete={() => removeMove(selectedMove.id)}
+              onEditCurve={(moveId) => beginCurvePick(moveId)}
             />
           )}
           {!selectedId && doc && (
@@ -1970,7 +2482,7 @@ export default function DirectorPage() {
           <ModalHeader>导出版本</ModalHeader>
           <ModalBody>
             {(doc?.exports || []).length === 0 ? (
-              <div className="text-sm text-[var(--fg-3)]">{'导出预演或静帧后会按 v{n} 编号记录在这里'}</div>
+              <div className="text-sm text-[var(--fg-3)]">{'导出预演或分镜帧后会按 v{n} 编号记录在这里'}</div>
             ) : (
               <div className="space-y-2 max-h-72 overflow-y-auto">
                 {(doc?.exports || []).slice().reverse().map((e, i) => (
@@ -2078,15 +2590,54 @@ export default function DirectorPage() {
         </ModalContent>
       </Modal>
 
-      {/* 从分镜生成：选择分镜弹框 */}
-      <Modal isOpen={!!shotPicker} onClose={() => setShotPicker(null)}>
-        <ModalContent className="w-[min(92vw,34rem)] max-h-[80vh]">
-          <ModalHeader className="flex items-center justify-between">
-            <span>从分镜生成场景</span>
-            <Button size="sm" variant="flat" color="primary" isLoading={importing}
-              isDisabled={!shotPicker?.selected?.size} onClick={confirmShotImport}>导入所选（{shotPicker?.selected?.size || 0}镜）</Button>
+      {/* 从分镜生成：第 1 步选择分镜 → 第 2 步选择生成模式（场景图全景 / 模型道具） */}
+      <Modal isOpen={!!shotPicker} onClose={() => { if (!importing) setShotPicker(null); }}>
+        <ModalContent className="w-[min(92vw,34rem)] max-h-[82vh]">
+          <ModalHeader className="flex items-center justify-between gap-2">
+            <span>{shotPicker?.step === 'mode' ? '选择场景生成模式' : '从分镜生成场景'}</span>
+            <span className="text-xs font-normal text-[var(--fg-3)]">
+              {shotPicker?.step === 'mode' ? `已选 ${shotPicker?.selected?.size || 0} 个分镜` : '第 1 步 / 共 2 步'}
+            </span>
           </ModalHeader>
           <ModalBody className="space-y-3">
+            {shotPicker?.step === 'mode' ? (() => {
+              const pickedShot = (shotPicker?.shots || []).find(s => shotPicker?.selected?.has(s.id));
+              const clip = (t, n) => { const v = String(t || '').replace(/\s+/g, ' ').trim(); return v.length > n ? v.slice(0, n) + '…' : v; };
+              const mode = shotPicker?.mode || 'model';
+              const modes = [
+                { key: 'model', title: '模型道具模式', badge: '默认', desc: '保留 sculta 场景建模：地板 + 1-2 面墙 + 极少数主体道具（已最简化、墙面与物件全部落地不漂浮），再放入白模人物。无需生图后端，导入更快。' },
+                { key: 'panorama', title: '场景图全景模式', badge: '最贴合场景', desc: '根据分镜场景图，调用内置 Qwen-Image 2.1 全景 LoRA 生成 360° 全景图作为场景背景，再放入白模人物，画面最贴合分镜场景。需启动生图后端，约 1-2 分钟。' },
+                { key: 'gaussian', title: '使用高斯场景', badge: '立体 3D', desc: '直接用分镜的场景参考图重建精简 3D 高斯背景并自动加载，不必先生成 360° 全景图；白模人物与立体场景同框，约 30 秒。' },
+              ];
+              return (
+                <div className="space-y-3">
+                  <div className="rounded-lg bg-white/[0.035] border border-[var(--line)] px-3 py-2 text-xs text-[var(--fg-2)]">
+                    已选分镜：<span className="text-[var(--fg)] font-medium">#{pickedShot?.idx ?? '?'} {clip(pickedShot?.scene_name, 18) || '（未命名场景）'}</span>
+                    <span className="text-[var(--fg-4)]"> · {clip([pickedShot?.camera, pickedShot?.visual].filter(Boolean).join(' / '), 42) || '—'}</span>
+                  </div>
+                  <div className="text-xs text-[var(--fg-3)]">请选择场景生成模式：</div>
+                  {modes.map(m => {
+                    const active = mode === m.key;
+                    return (
+                      <div key={m.key} role="button" tabIndex={0}
+                        onClick={() => pickerSetMode(m.key)}
+                        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickerSetMode(m.key); } }}
+                        className={`rounded-xl border-2 p-3 cursor-pointer transition-colors ${active ? 'border-[var(--accent)] bg-[color-mix(in_srgb,var(--accent)_12%,transparent)]' : 'border-[var(--line)] hover:bg-white/[0.035]'}`}>
+                        <div className="flex items-center gap-2">
+                          <div className={`w-3.5 h-3.5 rounded-full border-2 shrink-0 flex items-center justify-center ${active ? 'border-[var(--accent)]' : 'border-[var(--line-strong)]'}`}>
+                            {active ? <div className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" /> : null}
+                          </div>
+                          <span className="text-sm font-semibold text-[var(--fg)]">{m.title}</span>
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${m.key === 'panorama' ? 'bg-[#22D3EE]/15 text-[#0891B2]' : m.key === 'gaussian' ? 'bg-[#A78BFA]/20 text-[#7C3AED]' : 'bg-[var(--panel-3)]/60 text-[var(--fg-2)]'}`}>{m.badge}</span>
+                        </div>
+                        <div className="mt-1.5 pl-5 text-xs text-[var(--fg-3)] leading-relaxed">{m.desc}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })() : (
+            <>
             <div className="flex gap-2">
               <Select size="sm" className="flex-1 bg-white/[0.035] border-[var(--line)]"
                 selectedKeys={selectKeys(shotPicker?.projectId)} placeholder="选择来源项目"
@@ -2150,19 +2701,35 @@ export default function DirectorPage() {
                             )
                         );
                       })()}
+            </>
+            )}
           </ModalBody>
-          <ModalFooter>
-            <Button variant="flat" isDisabled={importing} onClick={() => setShotPicker(null)}>取消</Button>
+          <ModalFooter className="flex items-center justify-between">
+            {shotPicker?.step === 'mode' ? (
+              <>
+                <Button size="sm" variant="flat" isDisabled={importing} onClick={pickerBackToShots}>上一步</Button>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="flat" isDisabled={importing} onClick={() => setShotPicker(null)}>取消</Button>
+                  <Button size="sm" color="primary" isLoading={importing} isDisabled={!shotPicker?.mode}
+                    onClick={confirmShotImport}>开始导入（{shotPicker?.selected?.size || 0}镜）</Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <Button size="sm" variant="flat" isDisabled={importing} onClick={() => setShotPicker(null)}>取消</Button>
+                <Button size="sm" color="primary" isDisabled={!shotPicker?.selected?.size} onClick={pickerGoMode}>下一步：选择模式</Button>
+              </>
+            )}
           </ModalFooter>
         </ModalContent>
       </Modal>
 
-      {/* 分镜参考帧清单弹窗 */}
+      {/* 导出分镜帧弹窗：每个切镜一帧，可跳到该帧预览或直接导出该帧 */}
       <Modal isOpen={shotRefsOpen} onClose={() => setShotRefsOpen(false)}>
         <ModalContent>
-          <ModalHeader>分镜参考帧（{shotRefs.length}）</ModalHeader>
+          <ModalHeader>导出分镜帧（{shotRefs.length}）</ModalHeader>
           <ModalBody>
-            <div className="text-xs text-[var(--fg-3)] mb-2">每个切镜对应一帧，供静帧导出 / 预演抽帧使用</div>
+            <div className="text-xs text-[var(--fg-3)] mb-2">每个切镜对应一帧：可先「跳到该帧」预览，再「导出此帧」按当前导出设置输出 PNG</div>
             {shotRefs.length === 0 ? (
               <div className="text-sm text-[var(--fg-3)]">暂无切镜，单镜工程以默认机位第 0 帧为参考</div>
             ) : (
@@ -2173,6 +2740,8 @@ export default function DirectorPage() {
                     <span className="flex-1">第 {r.frame} 帧 · {r.camera_name}</span>
                     <button type="button" className="text-xs text-[#22D3EE] hover:underline"
                       onClick={() => { syncFrame(r.frame); setShotRefsOpen(false); }}>跳到该帧</button>
+                    <button type="button" className="text-xs text-[#22D3EE] hover:underline"
+                      onClick={() => { setShotRefsOpen(false); exportFrame(r.frame); }}>导出此帧</button>
                   </div>
                 ))}
               </div>
@@ -2217,6 +2786,46 @@ export default function DirectorPage() {
         </div>
       )}
       {loadingOverlay}
+      {panoBusyOverlay}
+      {/* 高斯场景生成弹框：生成进度 → 完成后询问是否加载 */}
+      {gaussianModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+          <div className="w-[420px] max-w-[92vw] rounded-xl border border-[var(--line)] bg-[var(--panel-2)] p-6 shadow-2xl">
+            <div className="text-base font-semibold text-[var(--fg)] mb-3">3D 高斯场景</div>
+            {gaussianModal.phase === 'generating' && (
+              <>
+                <div className="text-sm text-[var(--fg-2)] mb-3">{gaussianModal.label}</div>
+                <div className="w-full h-2 rounded-full bg-[var(--panel-3)] overflow-hidden">
+                  <div className="h-full bg-[#A78BFA] transition-all duration-500" style={{ width: `${gaussianModal.pct || 10}%` }} />
+                </div>
+                <div className="text-xs text-[var(--fg-4)] mt-3">基于当前分镜的场景参考图用 SHARP 单图重建，选定角度附近更真实；生成结果会缓存复用。</div>
+              </>
+            )}
+            {gaussianModal.phase === 'ready' && (
+              <>
+                <div className="text-sm text-[var(--fg)] mb-1">已为当前场景生成 3D 高斯场景</div>
+                <div className="text-xs text-[var(--fg-3)] mb-4">
+                  {gaussianModal.result?.count ? `${(gaussianModal.result.count / 10000).toFixed(1)} 万个高斯点` : '高斯点云'}
+                  {gaussianModal.result?.cached ? '（复用已缓存结果）' : ''}。是否加载到当前场景作为背景？
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="flat" onClick={() => setGaussianModal(null)}>暂不加载</Button>
+                  <Button size="sm" color="primary" onClick={confirmLoadGaussian}>加载高斯场景</Button>
+                </div>
+              </>
+            )}
+            {gaussianModal.phase === 'error' && (
+              <>
+                <div className="text-sm text-[var(--danger)] mb-4">{gaussianModal.error}</div>
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="flat" onClick={() => setGaussianModal(null)}>关闭</Button>
+                  <Button size="sm" color="primary" onClick={() => gaussianModal?.args && generateAndLoadGaussian(gaussianModal.args)}>重试</Button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2310,7 +2919,10 @@ function ActorPanel({ actor, onChange, onBeforeChange, onDelete, onDuplicate }) 
   // 当前生效参数 = 中性基线 + 已保存的覆盖；预设命中时高亮对应选项，否则显示「自定义」
   const params = { ...ACTOR_POSES.neutral, ...(def.pose || {}) };
   const [preset, setPreset] = useState(() => {
-    const hit = POSE_PRESET_IDS.find(k => ACTOR_POSES[k] && JSON.stringify(ACTOR_POSES[k]) === JSON.stringify(params));
+    const hit = POSE_PRESET_IDS.find(k => {
+      const target = canonicalPose(k);
+      return POSE_PARAMETERS.every(([p]) => Math.abs((params[p] || 0) - (target[p] || 0)) < 1e-4);
+    });
     return hit || 'custom';
   });
   const [collapsed, setCollapsed] = useState({});
@@ -2337,8 +2949,7 @@ function ActorPanel({ actor, onChange, onBeforeChange, onDelete, onDuplicate }) 
         hints={['X：左右移动（东 + / 西 -）', 'Y：上下移动（高度，上 + / 下 -，本工具以 Y 为竖直轴）', 'Z：前后移动（画面纵深，+ 朝向初始视角）']} />
       <QuatRow label="旋转" value={actor.model.quaternion} onChange={v => onChange('rotation', v)}
         hints={['X：前俯 / 后仰', 'Y：左右转（朝向）', 'Z：左右侧倾', 'W：旋转量（配合前三项）']} />
-      <Vec3Row label="缩放" value={actor.model.scale} onChange={v => onChange('scale', v)}
-        hints={['X：宽度放大', 'Y：高度放大', 'Z：厚度放大']} />
+      <ScaleRow label="缩放" value={actor.model.scale} onChange={v => onChange('scale', v)} />
       <div>
         <div className="text-xs text-[var(--fg-3)] mb-1">颜色</div>
         <Input type="color" defaultValue={def.color || '#bdbdbd'}
@@ -2400,7 +3011,7 @@ function PropPanel({ prop, actors = [], onChange, onDelete }) {
           }} size="sm" className="w-full bg-white/[0.035]">
           <SelectItem key="" id="">自由摆放（不挂载）</SelectItem>
           {actors.map(a => MOUNT_SOCKETS.map(s => (
-            <SelectItem key={`${a.id}|${s}`} id={`${a.id}|${s}`}>{a.name || a.id.slice(0, 8)} · {MOUNT_SOCKET_LABELS[s]}</SelectItem>
+            <SelectItem key={`${a.id}|${s}`} id={`${a.id}|${s}`}>{a.def?.name || a.name || a.id} · {MOUNT_SOCKET_LABELS[s]}</SelectItem>
           )))}
         </Select>
         {mount && <div className="text-[11px] text-[var(--fg-4)] mt-1">挂载中：位置/旋转由角色骨骼决定（移动、转身、摆姿态自动跟随）；缩放仍可调整</div>}
@@ -2411,8 +3022,7 @@ function PropPanel({ prop, actors = [], onChange, onDelete }) {
         <QuatRow label="旋转" value={prop.model.quaternion} onChange={v => onChange('rotation', v)}
           hints={['X：前俯 / 后仰', 'Y：左右转（朝向）', 'Z：左右侧倾', 'W：旋转量（配合前三项）']} />
       </>}
-      <Vec3Row label="缩放" value={prop.model.scale} onChange={v => onChange('scale', v)}
-        hints={['X：宽度放大', 'Y：高度放大', 'Z：厚度放大']} />
+      <ScaleRow label="缩放" value={prop.model.scale} onChange={v => onChange('scale', v)} />
       <div>
         <div className="text-xs text-[var(--fg-3)] mb-1">颜色</div>
         <Input type="color" defaultValue={prop.def.color || '#bdbdbd'}
@@ -2428,7 +3038,7 @@ const CAMERA_PRESET_LABELS = {
   current: '当前', front_medium: '正面中景', front_close: '正面特写', side_close: '侧面特写',
   over_left: '左后方', over_right: '右后方', high_45: '高45°', low_angle: '低角度', bird: '鸟瞰', dutch: '荷兰角',
 };
-function CameraPanel({ camera, objects = [], onChange, onTargetChange, onPreset }) {
+function CameraPanel({ camera, objects = [], onChange, onTargetChange, onPreset, onCaptureCurrent, onAimActor }) {
   const t = camera.camera_target || { mode: 'point', point: [0, 1, 0] };
   const targetObj = objects.find(o => o.id === t.target_id);
   return (
@@ -2441,6 +3051,12 @@ function CameraPanel({ camera, objects = [], onChange, onTargetChange, onPreset 
             <Chip key={p} variant="flat" size="sm" onClick={() => onPreset(p)}>{CAMERA_PRESET_LABELS[p] || p}</Chip>
           ))}
         </div>
+      </div>
+      <div className="flex gap-1">
+        <Button size="sm" variant="flat" className="flex-1" onClick={onCaptureCurrent}
+          title="把当前编辑视角（拖拽后的相机位姿）写回该机位">取当前视角</Button>
+        <Button size="sm" variant="flat" color="primary" className="flex-1" onClick={onAimActor}
+          title="保持当前视线方向与拍摄距离，把机位重新对准角色">对准角色</Button>
       </div>
       <Select selectedKey={camera.orientation_mode} onSelectionChange={(k) => { const v = selKey(k); camera.orientation_mode = v; onChange('orientation_mode', v); }} size="sm">
         <SelectItem key="free" id="free">自由视角</SelectItem>
@@ -2568,10 +3184,11 @@ function NumberField({ label, value, step, integer = true, className = '', input
 }
 
 // 运镜属性面板（对齐 reveric 标杆右栏）：区间 / 目标 / 参数方向 + 关联机位参数摘要
-function MovePanel({ move, camera, objects, duration, onChange, onDelete }) {
+function MovePanel({ move, camera, objects, duration, onChange, onDelete, onEditCurve }) {
   const preset = MOVE_PRESETS.find(m => m.id === move.kind);
   const needsTarget = preset?.subject;
   const dir = Array.isArray(move.direction) ? move.direction : [1, 0, 0];
+  const isCustom = move.kind === 'custom';
   return (
     <div className="space-y-3">
       <div className="text-sm font-semibold">{MOVE_LABELS[move.kind] || move.kind}</div>
@@ -2592,16 +3209,77 @@ function MovePanel({ move, camera, objects, duration, onChange, onDelete }) {
           </Select>
         </div>
       )}
-      <div>
-        <div className="text-xs text-[var(--fg-3)] mb-1">参数方向 [x, y, z]</div>
-        <div className="flex gap-1">
-          {[0, 1, 2].map(i => (
-            <NumberField key={i} className="w-20" inputClassName="text-center" step="0.1" integer={false} value={dir[i]}
-              onCommit={v => { const a = [...dir]; a[i] = v; onChange({ direction: a }); }} />
-          ))}
+      {isCustom ? (
+        <>
+          {/* 自由曲线：航点编辑 */}
+          <div className="rounded-lg border border-[#22D3EE]/40 bg-[#22D3EE]/5 p-2 space-y-2">
+            <div className="flex items-center gap-1">
+              <span className="text-xs text-[#22D3EE] font-medium flex-1">曲线航点（{(move.points || []).length} 个）</span>
+              <Button size="sm" variant="flat" color="primary" onClick={() => onEditCurve?.(move.id)}>场景点选</Button>
+            </div>
+            <div className="space-y-1">
+              {(move.points || []).map((pt, i) => (
+                <div key={i} className="flex items-center gap-1 text-[11px]">
+                  <span className="w-5 text-center text-[var(--fg-4)]">{i + 1}</span>
+                  <span className="flex-1 font-mono text-[var(--fg-3)] truncate">
+                    [{pt.map(v => Number(v).toFixed(1)).join(', ')}]
+                  </span>
+                  <button type="button" className="text-[#EF4444] hover:underline"
+                    onClick={() => { const a = move.points.filter((_, j) => j !== i); onChange({ points: a }); }}>删</button>
+                </div>
+              ))}
+              {(move.points || []).length < 2 && (
+                <div className="text-[10px] text-[var(--fg-4)]">至少 2 个航点才能生成曲线，点「场景点选」在视口依次点击</div>
+              )}
+            </div>
+            <div>
+              <div className="text-xs text-[var(--fg-3)] mb-1">运动函数</div>
+              <Select selectedKey={move.motion || 'linear'} onSelectionChange={k => onChange({ motion: selKey(k) })} size="sm" className="w-full">
+                {Object.entries(MOTION_LABEL).map(([v, label]) => <SelectItem key={v} id={v}>{label}（{v}）</SelectItem>)}
+              </Select>
+            </div>
+            <div className="text-[10px] text-[var(--fg-4)]">
+              相机沿曲线飞行（Catmull-Rom 样条 + 弧长均匀采样），运动函数控制加减速节奏。
+            </div>
+          </div>
+          {/* 注视目标关键帧（可选）：帧 → 空间点，播放时相机注视点随帧插值 */}
+          <div className="rounded-lg border border-[var(--line)] p-2 space-y-1">
+            <div className="flex items-center gap-1">
+              <span className="text-xs text-[var(--fg-3)] flex-1">注视目标关键帧（可选，{(move.target_keys || []).length} 个）</span>
+              <Button size="sm" variant="flat" onClick={() => {
+                const tk = [...(move.target_keys || []), { frame: move.start_frame, target: [0, 1, 0] }];
+                onChange({ target_keys: tk });
+              }}>＋ 添加</Button>
+            </div>
+            {(move.target_keys || []).map((k, i) => (
+              <div key={i} className="flex items-center gap-1 text-[11px]">
+                <NumberField className="w-16" label="帧" value={k.frame}
+                  onCommit={v => { const a = [...(move.target_keys || [])]; a[i] = { ...a[i], frame: v }; onChange({ target_keys: a }); }} />
+                <NumberField className="w-16" label="X" value={k.target?.[0] ?? 0} integer={false}
+                  onCommit={v => { const a = [...(move.target_keys || [])]; a[i] = { ...a[i], target: [v, a[i].target?.[1] ?? 0, a[i].target?.[2] ?? 0] }; onChange({ target_keys: a }); }} />
+                <NumberField className="w-16" label="Y" value={k.target?.[1] ?? 0} integer={false}
+                  onCommit={v => { const a = [...(move.target_keys || [])]; a[i] = { ...a[i], target: [a[i].target?.[0] ?? 0, v, a[i].target?.[2] ?? 0] }; onChange({ target_keys: a }); }} />
+                <NumberField className="w-16" label="Z" value={k.target?.[2] ?? 0} integer={false}
+                  onCommit={v => { const a = [...(move.target_keys || [])]; a[i] = { ...a[i], target: [a[i].target?.[0] ?? 0, a[i].target?.[1] ?? 0, v] }; onChange({ target_keys: a }); }} />
+                <button type="button" className="text-[#EF4444] hover:underline"
+                  onClick={() => { const a = (move.target_keys || []).filter((_, j) => j !== i); onChange({ target_keys: a }); }}>删</button>
+              </div>
+            ))}
+            <div className="text-[10px] text-[var(--fg-4)]">相机在关键帧之间线性注视不同空间点；不设则沿用机位注视目标</div>
+          </div>
+        </>
+      ) : (
+        <div>
+          <div className="text-xs text-[var(--fg-3)] mb-1">参数方向 [x, y, z]</div>
+          <div className="flex gap-1">
+            {[0, 1, 2].map(i => (
+              <NumberField key={i} className="w-20" inputClassName="text-center" step="0.1" integer={false} value={dir[i]}
+                onCommit={v => { const a = [...dir]; a[i] = v; onChange({ direction: a }); }} />
+            ))}
+          </div>
+          <div className="text-[10px] text-[var(--fg-4)] mt-1">运镜运动的空间方向；留默认即沿镜头轴向</div>
         </div>
-        <div className="text-[10px] text-[var(--fg-4)] mt-1">运镜运动的空间方向；留默认即沿镜头轴向</div>
-      </div>
+      )}
       <div className="rounded-lg border border-[var(--line)] p-2 space-y-1">
         <div className="text-xs text-[#22D3EE] mb-1">关联机位参数</div>
         <ParamRow label="位置" value={(camera?.position || []).map(v => Number(v).toFixed(2)).join(', ') || '—'} />
@@ -2715,6 +3393,28 @@ function Vec3Row({ label, value, onChange, hints }) {
   );
 }
 
+// 缩放滑块：统一放大/缩小（三轴同步），下方保留三轴数值微调；覆盖所有角色与道具
+function ScaleRow({ label = '缩放', value, onChange }) {
+  const arr = asArray(value, 3, [1, 1, 1]);
+  const uniform = (Number(arr[0]) + Number(arr[1]) + Number(arr[2])) / 3;
+  return (
+    <div>
+      <div className="flex justify-between text-xs text-[var(--fg-3)] mb-1">
+        <span>{label}</span><span>×{uniform.toFixed(2)}</span>
+      </div>
+      <Slider min={0.2} max={3} step={0.05} value={Math.min(3, Math.max(0.2, uniform))}
+        onChange={v => onChange([v, v, v])} />
+      <div className="flex gap-1 mt-1">
+        {[0, 1, 2].map(i => (
+          <Input key={i} type="number" step="0.1" value={Number(arr[i] || 0).toFixed(2)}
+            onChange={e => { const v = [...arr]; v[i] = parseFloat(e.target.value) || 0; onChange(v); }}
+            className="h-7 w-16 bg-white/[0.035] border-[var(--line)] text-xs text-center" />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function QuatRow({ label, value, onChange, hints }) {
   const arr = asArray(value, 4, [0, 0, 0, 1]);
   const axes = ['X', 'Y', 'Z', 'W'];
@@ -2767,14 +3467,14 @@ function NewPathTab({ doc, objects, duration, pathPick, onCancelPick, onFinishPi
   }, [objects.length]);
   const set = (patch) => setForm(f => ({ ...f, ...patch }));
   const header = (
-    <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--line)] bg-white/[0.035] shrink-0">
+    <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--line)] bg-white/[0.035] shrink-0 pointer-events-auto">
       <Button size="sm" variant="flat" onClick={onBack}>← 返回</Button>
       <span className="text-sm font-medium">新建行动路径</span>
       <span className="text-xs text-[var(--fg-3)]">（{objects.length} 个对象可绑定）</span>
     </div>
   );
   const formCol = (
-    <div className="w-72 border-r border-[var(--line)] overflow-y-auto p-4 shrink-0">
+    <div className="w-72 border-r border-[var(--line)] overflow-y-auto p-4 shrink-0 pointer-events-auto">
       <PathForm form={form} objects={objects} duration={duration} set={set}
         onSubmit={() => {
           if (!form.targetId) { toast.error('请先选择要绑定路径的对象'); return; }
@@ -2791,7 +3491,7 @@ function NewPathTab({ doc, objects, duration, pathPick, onCancelPick, onFinishPi
   // waypoints 且未点选：表单 + 占位提示
   if (form.kind === 'waypoints' && !pathPick) {
     return (
-      <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)]">
+      <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)] relative z-10">
         {header}
         <div className="flex flex-1 overflow-hidden">
           {formCol}
@@ -2804,9 +3504,10 @@ function NewPathTab({ doc, objects, duration, pathPick, onCancelPick, onFinishPi
   }
 
   // waypoints 点选中：中央视口 + 右列航点列表
+  // 注意：面板层要盖在常驻 canvas 之上（canvas 是绝对定位），中央区（无背景）pointer-events-none 把点击透传给 canvas
   if (form.kind === 'waypoints' && pathPick) {
     return (
-      <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)]">
+      <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)] relative z-10 pointer-events-none">
         {header}
         <div className="flex flex-1 overflow-hidden">
           {formCol}
@@ -2823,7 +3524,7 @@ function NewPathTab({ doc, objects, duration, pathPick, onCancelPick, onFinishPi
             )}
           </div>
           {/* 右列：航点列表 */}
-          <div className="w-64 border-l border-[var(--line)] overflow-y-auto p-3 shrink-0">
+          <div className="w-64 border-l border-[var(--line)] overflow-y-auto p-3 shrink-0 pointer-events-auto">
             <div className="text-xs text-[var(--fg-3)] mb-2">航点列表（{pathPick?.points.length || 0}）</div>
             {(pathPick?.points || []).length === 0 && (
               <div className="text-xs text-[var(--fg-4)]">点击中央地面依次添加航点</div>
@@ -2831,7 +3532,7 @@ function NewPathTab({ doc, objects, duration, pathPick, onCancelPick, onFinishPi
             {(pathPick?.points || []).map((p, i) => (
               <div key={i} className="flex items-center gap-2 text-xs bg-white/[0.035] rounded-lg px-2 py-1 mb-1">
                 <span className="w-5 text-center text-[#22D3EE] font-medium">{i + 1}</span>
-                <span className="flex-1 truncate">x:{p.x.toFixed(1)} y:{p.y.toFixed(1)} z:{p.z.toFixed(1)}</span>
+                <span className="flex-1 truncate">x:{(p[0] ?? 0).toFixed(1)} y:{(p[1] ?? 0).toFixed(1)} z:{(p[2] ?? 0).toFixed(1)}</span>
               </div>
             ))}
           </div>
@@ -2842,7 +3543,7 @@ function NewPathTab({ doc, objects, duration, pathPick, onCancelPick, onFinishPi
 
   // 几何路径：表单 + 场景占位
   return (
-    <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)]">
+    <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)] relative z-10">
       {header}
       <div className="flex flex-1 overflow-hidden">
         {formCol}
@@ -2877,12 +3578,29 @@ function PathForm({ form, objects, duration, set, onSubmit }) {
       </div>
       <div>
         <div className="text-xs text-[var(--fg-3)] mb-1">路径类型</div>
-        <div className="flex flex-wrap gap-1">
-          {['line', 'circle', 'rectangle', 'waypoints'].map(k => (
-            <Chip key={k} variant="flat" color={form.kind === k ? 'primary' : 'default'} onClick={() => set({ kind: k })}
-              title={k === 'waypoints' ? '多点寻路：提交后在中央地面依次点击航点' : undefined}>{k}</Chip>
-          ))}
-        </div>
+        {/* 一级：路径模式（现在的 WAYPOINT 多点寻路）/ 常规模式（其他三种几何路径） */}
+        <Select
+          selectedKey={form.kind === 'waypoints' ? 'path' : 'normal'}
+          onSelectionChange={k => {
+            const key = selKey(k);
+            if (key === 'path') set({ kind: 'waypoints' });
+            else set({ kind: form.kind === 'waypoints' ? 'line' : form.kind });
+          }}
+          size="sm" className="w-full bg-white/[0.035]" aria-label="路径模式">
+          <SelectItem key="path" id="path">路径模式（WAYPOINT）</SelectItem>
+          <SelectItem key="normal" id="normal">常规模式</SelectItem>
+        </Select>
+        {/* 二级：常规模式下选直线 / 圆形 / 矩形 */}
+        {form.kind !== 'waypoints' && (
+          <Select
+            selectedKey={form.kind}
+            onSelectionChange={k => set({ kind: selKey(k) })}
+            size="sm" className="w-full bg-white/[0.035] mt-2" aria-label="常规路径形状">
+            <SelectItem key="line" id="line">直线（line）</SelectItem>
+            <SelectItem key="circle" id="circle">圆形（circle）</SelectItem>
+            <SelectItem key="rectangle" id="rectangle">矩形（rectangle）</SelectItem>
+          </Select>
+        )}
       </div>
       <div>
         <div className="text-xs text-[var(--fg-3)] mb-1">运动函数</div>
@@ -2933,7 +3651,7 @@ function PathPage({ doc, objects, paths, selectedId, onSelect, showPaths, onTogg
   });
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)]">
+    <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg)] relative z-10">
       {/* 顶栏 */}
       <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--line)] bg-white/[0.035] shrink-0">
         <Button size="sm" variant="flat" onClick={onBack}>← 返回视口</Button>
